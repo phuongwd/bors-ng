@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Create bors-ng GitHub App</title>
+</head>
+<body>
+  <!--
+    Open this file in a browser that is logged in to the GitHub account that
+    will own the App, then press the button. GitHub shows a confirmation page
+    and, after "Create GitHub App", redirects to redirect_url with ?code=XXXX.
+    Exchange the code within one hour:
+      gh api -X POST /app-manifests/XXXX/conversions
+    The response holds id, pem, client_id, client_secret and webhook_secret.
+    Store them outside the repository (see README.md next to this file).
+
+    The webhook is created inactive: bors runs in polling mode behind NAT.
+    Set hook_attributes.active to true and the url to a public endpoint
+    (for example a tunnel) to receive events instead.
+  -->
+  <form action="https://github.com/settings/apps/new" method="post">
+    <input type="hidden" name="manifest" id="manifest">
+    <button type="submit">Create GitHub App</button>
+  </form>
+  <script>
+    document.getElementById("manifest").value = JSON.stringify({
+      name: "bors-mq-" + Math.random().toString(36).slice(2, 8),
+      url: "http://localhost:4000/",
+      redirect_url: "http://localhost:4000/",
+      callback_urls: ["http://localhost:4000/auth/github/callback"],
+      public: false,
+      request_oauth_on_install: false,
+      hook_attributes: {
+        url: "https://example.invalid/webhook/github",
+        active: false
+      },
+      default_permissions: {
+        metadata: "read",
+        contents: "write",
+        pull_requests: "write",
+        issues: "write",
+        statuses: "write",
+        checks: "read"
+      },
+      default_events: [
+        "issue_comment",
+        "pull_request",
+        "pull_request_review",
+        "pull_request_review_comment",
+        "status",
+        "check_run",
+        "check_suite",
+        "repository"
+      ]
+    });
+  </script>
+</body>
+</html>
