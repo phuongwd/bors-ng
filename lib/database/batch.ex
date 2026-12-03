@@ -162,7 +162,7 @@ defmodule BorsNG.Database.Batch do
       if batch.state == :waiting do
         batch.project.batch_delay_sec
       else
-        batch.project.batch_poll_period_sec
+        Project.batch_poll_period_sec(batch.project)
       end
 
     batch.last_polled + period

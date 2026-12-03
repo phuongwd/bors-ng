@@ -133,8 +133,22 @@ defmodule BorsNG.Worker.Syncer do
     openings ++ closings
   end
 
+  # A head that moved since bors last saw it is a push bors missed. Cancel
+  # what was approved on the old head, as a `synchronize` webhook would;
+  # otherwise the sync would carry the approval over to commits nobody
+  # reviewed.
   def do_synchronize!(project_id, {:open, pr}) do
-    sync_patch(project_id, pr)
+    previous = Repo.get_by(Patch, project_id: project_id, pr_xref: pr.number)
+    patch = sync_patch(project_id, pr)
+
+    if previous != nil and previous.open and previous.commit != pr.head_sha do
+      batcher = Batcher.Registry.get(project_id)
+      Batcher.cancel(batcher, patch.id, :push)
+      attemptor = Attemptor.Registry.get(project_id)
+      Attemptor.cancel(attemptor, patch.id)
+    end
+
+    patch
   end
 
   def do_synchronize!(project_id, {:close, patch}) do
