@@ -82,6 +82,12 @@ defmodule BorsNG.AuthController do
     end
   end
 
+  # GitHub sends the user back with an `error` and no code when they don't
+  # authorize bors (`access_denied`) or the App's settings are wrong.
+  def callback(conn, %{"provider" => _provider, "error" => error}) do
+    login_failed(conn, {:authorize, error})
+  end
+
   defp log_in(conn, provider, client) do
     # Request the user's data with the access token
     user = get_user!(provider, client)
@@ -108,6 +114,12 @@ defmodule BorsNG.AuthController do
   defp authorize_url!("github"), do: @github_api.authorize_url!
   defp authorize_url!(_), do: raise("No matching provider available")
 
+  @misconfigured [
+    "incorrect_client_credentials",
+    "redirect_uri_mismatch",
+    "application_suspended"
+  ]
+
   # Not a redirect to a page that needs a login: that would send the browser
   # back to GitHub, which, for a user who already authorized bors, comes
   # straight back here with a new code, in a loop while the exchange fails.
@@ -116,6 +128,17 @@ defmodule BorsNG.AuthController do
 
     {status, message} =
       case reason do
+        # The App's client ID, secret or callback URL don't match GitHub's.
+        {_, error} when error in @misconfigured ->
+          {:internal_server_error,
+           "bors's GitHub App settings don't match GitHub's. Ask the bors admin."}
+
+        {:authorize, "access_denied"} ->
+          {:forbidden, "The login was not authorized on GitHub."}
+
+        {:authorize, _error} ->
+          {:bad_request, "GitHub did not authorize the login."}
+
         {:github, _error} ->
           {:bad_request, "GitHub did not accept the login code."}
 

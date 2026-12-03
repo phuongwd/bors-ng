@@ -15,7 +15,7 @@ defmodule BorsNG.GitHub.OAuth2 do
       authorize_url: "#{github}/login/oauth/authorize",
       token_url: "#{github}/login/oauth/access_token",
       request_opts:
-        BorsNG.TLS.hackney_options() ++
+        BorsNG.TLS.short_hackney_options() ++
           case System.get_env("HTTPS_PROXY") do
             nil ->
               []

@@ -31,14 +31,7 @@ defmodule BorsNG.TLS do
 
   @doc """
   hackney's options for a request: `hackney_ssl_options/0`, over HTTP/1.1 on
-  pooled connections, with the connect and receive timeouts of
-  `GITHUB_API_TIMEOUT`.
-
-  The connect timeout also bounds the wait for a pooled connection. Without
-  it, hackney allows 8 s, and hackney resolves a host name's AAAA record
-  before its A record, through Erlang's own DNS client. Where AAAA queries go
-  unanswered, as through the DNS of some Docker setups, that lookup alone
-  takes 8 s, so every new connection failed with `:checkout_timeout`.
+  pooled connections.
 
   When a request brings its own `:ssl_options`, hackney 4 neither reuses an
   HTTPS/1.1 connection nor resumes a TLS session unless `:ssl_pooling` is on,
@@ -48,16 +41,31 @@ defmodule BorsNG.TLS do
   """
   @spec hackney_options() :: keyword
   def hackney_options do
-    timeout = Confex.fetch_env!(:bors, :api_github_timeout) - 1
-
-    [
-      connect_timeout: timeout,
-      recv_timeout: timeout,
-      ssl_options: hackney_ssl_options(),
-      protocols: [:http1],
-      ssl_pooling: true
-    ]
+    [ssl_options: hackney_ssl_options(), protocols: [:http1], ssl_pooling: true]
   end
+
+  @doc """
+  `hackney_options/0` with a connect and a receive timeout of
+  `short_timeout_ms/0`, for the requests that don't set their own: the login's
+  token exchange and Zulip messages.
+
+  Without them, hackney allows 8 s to connect, and the same 8 s bounds the
+  wait for a pooled connection. hackney resolves a host name's AAAA record
+  before its A record, through Erlang's own DNS client, and where AAAA
+  queries go unanswered, as through the DNS of some Docker setups, that
+  lookup alone takes 8 s, so every new connection failed with
+  `:checkout_timeout`. The limit stays short because a user's browser waits
+  for the token exchange, and the batcher for a Zulip message.
+  """
+  @spec short_hackney_options() :: keyword
+  def short_hackney_options do
+    [connect_timeout: short_timeout_ms(), recv_timeout: short_timeout_ms()] ++
+      hackney_options()
+  end
+
+  @doc "The timeout of `short_hackney_options/0`, in ms: an 8 s DNS wait and the request."
+  @spec short_timeout_ms() :: pos_integer
+  def short_timeout_ms, do: 20_000
 
   @doc """
   hackney's `:ssl_options` for a request.

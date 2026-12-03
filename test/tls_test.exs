@@ -23,13 +23,13 @@ defmodule BorsNG.TLSTest do
 
   # hackney's own limit is 8 s, for the connection and for the wait for a
   # pooled one, and its AAAA lookup alone can take that long.
-  test "requests wait as long as GITHUB_API_TIMEOUT, not hackney's 8 s" do
-    timeout = Confex.fetch_env!(:bors, :api_github_timeout) - 1
-    opts = TLS.hackney_options()
+  test "the short options wait longer than hackney's 8 s, and not long" do
+    opts = TLS.short_hackney_options()
 
-    assert opts[:connect_timeout] == timeout
-    assert opts[:recv_timeout] == timeout
-    assert is_integer(timeout) and timeout > 8_000
+    assert opts[:connect_timeout] == TLS.short_timeout_ms()
+    assert opts[:recv_timeout] == TLS.short_timeout_ms()
+    assert TLS.short_timeout_ms() in 10_000..30_000
+    assert Keyword.take(opts, Keyword.keys(TLS.hackney_options())) == TLS.hackney_options()
   end
 
   test "hackney replaces its certifi defaults with them, and keeps its hostname check" do
@@ -69,6 +69,7 @@ defmodule BorsNG.TLSTest do
     assert Keyword.take(request_opts, Keyword.keys(TLS.hackney_options())) ==
              TLS.hackney_options()
 
-    assert request_opts[:connect_timeout] == Confex.fetch_env!(:bors, :api_github_timeout) - 1
+    assert request_opts[:connect_timeout] == TLS.short_timeout_ms()
+    assert request_opts[:recv_timeout] == TLS.short_timeout_ms()
   end
 end

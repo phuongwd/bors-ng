@@ -89,4 +89,14 @@ defmodule BorsNG.GitHub.OAuth2Test do
   test "an error status is an error" do
     assert OAuth2.get_token(code: "down") == {:error, {:status, 503}}
   end
+
+  # As when the token exchange can't connect or times out.
+  test "a request that gets no answer is an error with hackney's reason" do
+    root = Application.get_env(:bors, :html_github_root)
+    # Nothing listens on port 1.
+    Application.put_env(:bors, :html_github_root, "http://localhost:1")
+    on_exit(fn -> Application.put_env(:bors, :html_github_root, root) end)
+
+    assert OAuth2.get_token(code: "good") == {:error, :econnrefused}
+  end
 end
