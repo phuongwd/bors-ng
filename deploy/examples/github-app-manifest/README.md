@@ -48,9 +48,11 @@ belong to a personal account.
    chmod 600 bors.env
    ```
 
-The agent adds the remaining variables (`DATABASE_URL`, `PUBLIC_HOST=localhost`,
-`PUBLIC_PORT=4000`, `PUBLIC_PROTOCOL=http`, `BORS_POLL_PERIOD`) when it starts
-the container with `--env-file`.
+The agent adds the remaining variables when it starts the container with
+`--env-file`: `DATABASE_URL`, `DATABASE_USE_SSL=false`, `RELEASE_COOKIE` (random,
+the release refuses to start without it), `PUBLIC_HOST=localhost`,
+`PUBLIC_PORT=4000`, `PUBLIC_PROTOCOL=http`, `BORS_POLL_PERIOD`. bors calls
+`GET /app` at boot and exits if the App id or key is wrong.
 
 ## Sandbox repo for the end-to-end test
 
