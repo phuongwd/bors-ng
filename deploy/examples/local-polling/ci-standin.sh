@@ -35,7 +35,9 @@ already_posted() {
 
 last=""
 while :; do
-  sha="$(gh api "repos/$repo/branches/$branch" --jq .commit.sha 2> /dev/null || true)"
+  # Before bors's first push the branch is missing: gh prints the 404 body on
+  # stdout, so keep the output only when the call succeeds.
+  sha="$(gh api "repos/$repo/branches/$branch" --jq .commit.sha 2> /dev/null)" || sha=""
 
   if [ -n "$sha" ] && [ "$sha" != "$last" ]; then
     last="$sha"
