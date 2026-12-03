@@ -1,0 +1,76 @@
+# bors in polling mode on one machine that GitHub cannot reach: bors and
+# PostgreSQL, built from this repository's Dockerfile for the local
+# architecture. Only the dashboard is published, on loopback.
+#
+#   BORS_ENV_FILE=$HOME/.config/bors-mq/bors.env docker compose up -d --build
+#
+# The env file holds the App's secrets and RELEASE_COOKIE
+# (deploy/examples/github-app-manifest/exchange-code.sh writes it). It stays
+# outside the repository; this file names no secret. The database is reachable
+# only from the bors container, so its password here is not one.
+name: bors-local
+
+x-bors: &bors
+  image: bors-ng:local
+  env_file:
+    - ${BORS_ENV_FILE:?set BORS_ENV_FILE to the env file with the App secrets}
+  environment:
+    DATABASE_URL: postgres://bors:bors@db/bors
+    DATABASE_USE_SSL: "false"
+    POOL_SIZE: "5"
+    PUBLIC_HOST: localhost
+    PUBLIC_PORT: "4000"
+    PUBLIC_PROTOCOL: http
+    FORCE_SSL: "false"
+    ALLOW_PRIVATE_REPOS: "true"
+    # Polling mode: see POLLING.md.
+    BORS_POLLING: "true"
+    BORS_POLLING_PERIOD: "30000"
+    BORS_POLL_PERIOD: "30000"
+    BORS_BATCH_POLL_PERIOD_SEC: "30"
+    # A small VM: fewer schedulers and no busy-waiting.
+    ERL_FLAGS: "+S 2:2 +sbwt none +sbwtdcpu none +sbwtdio none"
+  depends_on:
+    db:
+      condition: service_healthy
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: bors
+      POSTGRES_PASSWORD: bors
+      POSTGRES_DB: bors
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=20"]
+    volumes:
+      - db:/var/lib/postgresql/data
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bors"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Migrations don't run when bors starts; this runs them first.
+  migrate:
+    <<: *bors
+    build:
+      context: ../../..
+    command: ["eval", "BorsNG.Database.Migrate.run_standalone()"]
+    mem_limit: 384m
+    restart: "no"
+
+  bors:
+    <<: *bors
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:4000:4000"
+    mem_limit: 512m
+    restart: unless-stopped
+
+volumes:
+  db:

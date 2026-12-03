@@ -26,31 +26,22 @@ belong to a personal account.
    "Create GitHub App". Check the permissions on the GitHub page, then confirm.
 2. GitHub redirects to `http://localhost:4000/?code=XXXX`. The page will not
    load; copy the `code` value from the address bar.
-3. Within one hour, exchange the code and save the result outside any repo:
+3. Within one hour, exchange the code. This writes `app.json` and `bors.env`
+   with mode 600 to `~/.config/bors-mq` (`BORS_MQ_DIR` changes it) and prints
+   no secret:
 
    ```sh
-   mkdir -p ~/.config/bors-mq && chmod 700 ~/.config/bors-mq
-   gh api -X POST /app-manifests/XXXX/conversions > ~/.config/bors-mq/app.json
-   chmod 600 ~/.config/bors-mq/app.json
+   deploy/examples/github-app-manifest/exchange-code.sh XXXX
    ```
 
-4. On the App page (`https://github.com/settings/apps/<slug>`), "Install App",
-   choose "Only select repositories" and pick the sandbox repo only.
-5. Build the env file from `app.json` (never commit it):
+4. Install the App with the link the script prints: "Only select
+   repositories", and pick the repos bors should manage.
 
-   ```sh
-   cd ~/.config/bors-mq
-   jq -r '"GITHUB_INTEGRATION_ID=\(.id)\nGITHUB_CLIENT_ID=\(.client_id)\nGITHUB_CLIENT_SECRET=\(.client_secret)"' app.json > bors.env
-   # webhook is inactive, so any random secret works; bors still requires one
-   printf 'GITHUB_WEBHOOK_SECRET=%s\n' "$(openssl rand -hex 32)" >> bors.env
-   printf 'GITHUB_INTEGRATION_PEM=%s\n' "$(jq -r .pem app.json | openssl base64 -A)" >> bors.env
-   printf 'SECRET_KEY_BASE=%s\n' "$(openssl rand -base64 48 | tr -d '\n')" >> bors.env
-   chmod 600 bors.env
-   ```
-
-The agent adds the remaining variables (`DATABASE_URL`, `PUBLIC_HOST=localhost`,
-`PUBLIC_PORT=4000`, `PUBLIC_PROTOCOL=http`, `BORS_POLL_PERIOD`) when it starts
-the container with `--env-file`.
+`bors.env` holds the App's id, key and OAuth client, a webhook secret (bors
+needs one even with the webhook inactive), `SECRET_KEY_BASE` and
+`RELEASE_COOKIE`. The rest (`DATABASE_URL`, `PUBLIC_HOST=localhost`, the
+polling settings) is in `deploy/examples/local-polling/compose.yaml`; see
+`POLLING.md`.
 
 ## Sandbox repo for the end-to-end test
 
@@ -64,8 +55,8 @@ the container with `--env-file`.
   ```
 
 - A CI stand-in that posts that status on pushes to `staging`, so the test does
-  not touch the real Jenkins. A GitHub Actions job on `push: branches: [staging]`
-  that fails when any file contains `FAIL`, and posts the result with
-  `gh api repos/{owner}/{repo}/statuses/{sha} -f context=continuous-integration/jenkins/branch -f state=...`.
+  not touch the real Jenkins: `deploy/examples/local-polling/ci-standin.sh
+  <owner/repo>` runs on the same machine, watches the `staging` head with the
+  GitHub API, and posts failure when a file contains `FAIL`, else success.
 - Three issues and three PRs with `Closes #N` in the body, one PR adding a file
   that contains `FAIL`, to prove batching, bisect, merge commit and issue close.
