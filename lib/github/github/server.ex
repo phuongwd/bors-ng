@@ -1410,11 +1410,7 @@ defmodule BorsNG.GitHub.Server do
       end
 
     params =
-      [
-        connect_timeout: Confex.get_env(:bors, :api_github_timeout, 8_000) - 1,
-        recv_timeout: Confex.get_env(:bors, :api_github_timeout, 8_000) - 1
-      ] ++
-        BorsNG.TLS.hackney_options() ++
+      BorsNG.TLS.hackney_options() ++
         case System.get_env("HTTPS_PROXY") do
           nil ->
             []

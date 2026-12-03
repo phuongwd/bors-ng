@@ -31,7 +31,14 @@ defmodule BorsNG.TLS do
 
   @doc """
   hackney's options for a request: `hackney_ssl_options/0`, over HTTP/1.1 on
-  pooled connections.
+  pooled connections, with the connect and receive timeouts of
+  `GITHUB_API_TIMEOUT`.
+
+  The connect timeout also bounds the wait for a pooled connection. Without
+  it, hackney allows 8 s, and hackney resolves a host name's AAAA record
+  before its A record, through Erlang's own DNS client. Where AAAA queries go
+  unanswered, as through the DNS of some Docker setups, that lookup alone
+  takes 8 s, so every new connection failed with `:checkout_timeout`.
 
   When a request brings its own `:ssl_options`, hackney 4 neither reuses an
   HTTPS/1.1 connection nor resumes a TLS session unless `:ssl_pooling` is on,
@@ -41,7 +48,15 @@ defmodule BorsNG.TLS do
   """
   @spec hackney_options() :: keyword
   def hackney_options do
-    [ssl_options: hackney_ssl_options(), protocols: [:http1], ssl_pooling: true]
+    timeout = Confex.fetch_env!(:bors, :api_github_timeout) - 1
+
+    [
+      connect_timeout: timeout,
+      recv_timeout: timeout,
+      ssl_options: hackney_ssl_options(),
+      protocols: [:http1],
+      ssl_pooling: true
+    ]
   end
 
   @doc """
