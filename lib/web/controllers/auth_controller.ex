@@ -19,6 +19,8 @@ defmodule BorsNG.AuthController do
 
   alias BorsNG.Worker.Syncer
 
+  require Logger
+
   @github_api Confex.fetch_env!(:bors, :oauth2)
 
   @doc """
@@ -74,8 +76,13 @@ defmodule BorsNG.AuthController do
   """
   def callback(conn, %{"provider" => provider, "code" => code}) do
     # Exchange an auth code for an access token
-    client = get_token!(provider, code)
+    case get_token(provider, code) do
+      {:ok, client} -> log_in(conn, provider, client)
+      {:error, reason} -> login_failed(conn, reason)
+    end
+  end
 
+  defp log_in(conn, provider, client) do
     # Request the user's data with the access token
     user = get_user!(provider, client)
     avatar = user.avatar_url
@@ -101,8 +108,31 @@ defmodule BorsNG.AuthController do
   defp authorize_url!("github"), do: @github_api.authorize_url!
   defp authorize_url!(_), do: raise("No matching provider available")
 
-  defp get_token!("github", code), do: @github_api.get_token!(code: code)
-  defp get_token!(_, _), do: raise("No matching provider available")
+  # Not a redirect to a page that needs a login: that would send the browser
+  # back to GitHub, which, for a user who already authorized bors, comes
+  # straight back here with a new code, in a loop while the exchange fails.
+  defp login_failed(conn, reason) do
+    Logger.warning("AuthController: GitHub login failed: #{inspect(reason)}")
+
+    {status, message} =
+      case reason do
+        {:github, _error} ->
+          {:bad_request, "GitHub did not accept the login code."}
+
+        _ ->
+          {:bad_gateway, "bors could not get a login token from GitHub."}
+      end
+
+    conn
+    |> put_resp_content_type("text/html")
+    |> send_resp(
+      status,
+      "<p>#{message} <a href=\"#{auth_path(conn, :index, "github")}\">Log in again</a></p>"
+    )
+  end
+
+  defp get_token("github", code), do: @github_api.get_token(code: code)
+  defp get_token(_, _), do: raise("No matching provider available")
 
   defp get_user!("github", client), do: @github_api.get_user!(client)
   defp get_user!(_, _), do: raise("No matching provider available")

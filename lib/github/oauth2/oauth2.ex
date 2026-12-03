@@ -44,10 +44,33 @@ defmodule BorsNG.GitHub.OAuth2 do
     OAuth2.Client.authorize_url!(client(), [])
   end
 
-  @spec get_token!(keyword) :: t
-  def get_token!(params \\ []) do
+  @doc """
+  Exchange the code GitHub sent back for an access token.
+
+  GitHub answers a code it doesn't accept (wrong, used or expired) with
+  status 200 and an `error` field instead of a token.
+  """
+  @spec get_token(keyword) :: {:ok, t} | {:error, term}
+  def get_token(params \\ []) do
     params = Keyword.merge(params, client_secret: client().client_secret)
-    OAuth2.Client.get_token!(client(), params)
+
+    case OAuth2.Client.get_token(client(), params) do
+      {:ok, %OAuth2.Client{token: %OAuth2.AccessToken{access_token: token}} = client}
+      when is_binary(token) and token != "" ->
+        {:ok, client}
+
+      {:ok, %OAuth2.Client{token: %OAuth2.AccessToken{other_params: %{"error" => error}}}} ->
+        {:error, {:github, error}}
+
+      {:ok, _client} ->
+        {:error, :no_token}
+
+      {:error, %OAuth2.Response{status_code: status}} ->
+        {:error, {:status, status}}
+
+      {:error, %OAuth2.Error{reason: reason}} ->
+        {:error, reason}
+    end
   end
 
   @doc """

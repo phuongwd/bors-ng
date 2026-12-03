@@ -39,6 +39,22 @@ defmodule BorsNG.AuthControllerTest do
     end
   end
 
+  test "a code GitHub does not accept is answered without a login", %{conn: conn} do
+    conn = get(conn, auth_path(conn, :callback, "github", %{"code" => "wrong"}))
+
+    assert html_response(conn, 400) =~ "GitHub did not accept the login code"
+    assert html_response(conn, 400) =~ ~s(href="/auth/github")
+    assert is_nil(get_session(conn, :current_user))
+  end
+
+  test "a token exchange that gets no answer is a bad gateway", %{conn: conn} do
+    conn =
+      get(conn, auth_path(conn, :callback, "github", %{"code" => "MOCK_GITHUB_UNREACHABLE"}))
+
+    assert html_response(conn, 502) =~ "could not get a login token from GitHub"
+    assert is_nil(get_session(conn, :current_user))
+  end
+
   test "a login stores the user's row and GitHub user ID", %{conn: conn, space: space} do
     conn = login(conn)
     assert get_session(conn, :current_user) == space.id
