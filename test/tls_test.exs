@@ -21,6 +21,17 @@ defmodule BorsNG.TLSTest do
     assert opts[:ssl_pooling] == true
   end
 
+  # hackney's own limit is 8 s, for the connection and for the wait for a
+  # pooled one, and its AAAA lookup alone can take that long.
+  test "the short options wait longer than hackney's 8 s, and not long" do
+    opts = TLS.short_hackney_options()
+
+    assert opts[:connect_timeout] == TLS.short_timeout_ms()
+    assert opts[:recv_timeout] == TLS.short_timeout_ms()
+    assert TLS.short_timeout_ms() in 10_000..30_000
+    assert Keyword.take(opts, Keyword.keys(TLS.hackney_options())) == TLS.hackney_options()
+  end
+
   test "hackney replaces its certifi defaults with them, and keeps its hostname check" do
     opts = :hackney_ssl.ssl_opts(~c"api.github.com", ssl_options: TLS.hackney_ssl_options())
 
@@ -57,5 +68,8 @@ defmodule BorsNG.TLSTest do
 
     assert Keyword.take(request_opts, Keyword.keys(TLS.hackney_options())) ==
              TLS.hackney_options()
+
+    assert request_opts[:connect_timeout] == TLS.short_timeout_ms()
+    assert request_opts[:recv_timeout] == TLS.short_timeout_ms()
   end
 end

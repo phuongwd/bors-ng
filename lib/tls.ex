@@ -45,6 +45,29 @@ defmodule BorsNG.TLS do
   end
 
   @doc """
+  `hackney_options/0` with a connect and a receive timeout of
+  `short_timeout_ms/0`, for the requests that don't set their own: the login's
+  token exchange and Zulip messages.
+
+  Without them, hackney allows 8 s to connect, and the same 8 s bounds the
+  wait for a pooled connection. hackney resolves a host name's AAAA record
+  before its A record, through Erlang's own DNS client, and where AAAA
+  queries go unanswered, as through the DNS of some Docker setups, that
+  lookup alone takes 8 s, so every new connection failed with
+  `:checkout_timeout`. The limit stays short because a user's browser waits
+  for the token exchange, and the batcher for a Zulip message.
+  """
+  @spec short_hackney_options() :: keyword
+  def short_hackney_options do
+    [connect_timeout: short_timeout_ms(), recv_timeout: short_timeout_ms()] ++
+      hackney_options()
+  end
+
+  @doc "The timeout of `short_hackney_options/0`, in ms: an 8 s DNS wait and the request."
+  @spec short_timeout_ms() :: pos_integer
+  def short_timeout_ms, do: 20_000
+
+  @doc """
   hackney's `:ssl_options` for a request.
 
   hackney merges them into its defaults, so its hostname check stays. They
