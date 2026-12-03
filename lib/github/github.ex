@@ -126,6 +126,58 @@ defmodule BorsNG.GitHub do
     call_with_retry(:get_pr_commits, repo_conn, {pr_xref}, 500, 4_000)
   end
 
+  @doc """
+  One attempt at the list of open PRs, for the poller, which tries again on
+  its next tick. A rate limit is `{:error, :rate_limited, seconds}`.
+  """
+  @spec get_open_prs(tconn) :: {:ok, [tpr]} | {:error, term} | {:error, term, term}
+  def get_open_prs(repo_conn) do
+    safe_genserver_call(
+      :get_open_prs,
+      repo_conn,
+      {},
+      Confex.fetch_env!(:bors, :api_github_timeout)
+    )
+  end
+
+  @typedoc "An issue or PR comment, as the poller reads it."
+  @type tcomment :: %{
+          id: integer,
+          issue_number: integer,
+          user: map,
+          body: binary | nil,
+          created_at: DateTime.t()
+        }
+
+  @doc """
+  The repository's comments newer than `after_id`, oldest first, in one
+  attempt. `since` narrows the request. With `after_id` nil, it returns only
+  the newest comment. A rate limit is `{:error, :rate_limited, seconds}`.
+  """
+  @spec list_new_comments(tconn, DateTime.t() | nil, integer | nil) ::
+          {:ok, [tcomment]} | {:error, term} | {:error, term, term}
+  def list_new_comments(repo_conn, since, after_id) do
+    safe_genserver_call(
+      :list_new_comments,
+      repo_conn,
+      {since, after_id},
+      Confex.fetch_env!(:bors, :api_github_timeout)
+    )
+  end
+
+  @doc """
+  Like `get_pr/2`, but one attempt. Use it when the caller tries again later.
+  """
+  @spec get_pr_once(tconn, integer) :: {:ok, tpr} | {:error, term}
+  def get_pr_once(repo_conn, pr_xref) do
+    safe_genserver_call(
+      :get_pr,
+      repo_conn,
+      {pr_xref},
+      Confex.fetch_env!(:bors, :api_github_timeout)
+    )
+  end
+
   @spec get_open_prs!(tconn) :: [tpr]
   def get_open_prs!(repo_conn) do
     {:ok, prs} =

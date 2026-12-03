@@ -117,7 +117,7 @@ defmodule BorsNG.Database.Attempt do
 
   @spec get_next_poll_unix_sec(t, Project.t()) :: non_neg_integer
   def get_next_poll_unix_sec(attempt, project) do
-    attempt.last_polled + project.batch_poll_period_sec
+    attempt.last_polled + Project.batch_poll_period_sec(project)
   end
 
   @spec changeset(t | Ecto.Changeset.t(), map) :: Ecto.Changeset.t()

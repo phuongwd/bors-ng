@@ -43,7 +43,8 @@ defmodule BorsNG.ApplicationTest do
       BorsNG.Worker.BranchDeleter,
       BorsNG.Worker.DelegationTimer,
       BorsNG.Worker.LabelBackstopTimer,
-      BorsNG.Worker.Batcher.GetBorsToml.Cache
+      BorsNG.Worker.Batcher.GetBorsToml.Cache,
+      BorsNG.Worker.Poller
     ]
 
     endpoint_index = index.(BorsNG.Endpoint)

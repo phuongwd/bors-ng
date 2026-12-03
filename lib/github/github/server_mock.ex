@@ -93,6 +93,7 @@ defmodule BorsNG.GitHub.ServerMock do
             statuses: %{tbranch => %{bitstring => :open | :closed | :running}},
             files: %{tbranch => %{bitstring => bitstring}},
             collaborators: [tcollaborator],
+            issue_comments: [BorsNG.GitHub.tcomment()],
             issue_states: %{integer => :open | :closed | :error}
           },
           {:installation, number} => %{
@@ -109,7 +110,8 @@ defmodule BorsNG.GitHub.ServerMock do
           :list_issues_by_label_error => boolean,
           :get_reviews_error => integer,
           :post_commit_status_error => integer,
-          :post_comment_error => integer
+          :post_comment_error => integer,
+          :rate_limited => integer
         }
 
   def put_state(state) do
@@ -332,6 +334,31 @@ defmodule BorsNG.GitHub.ServerMock do
       {:ok, _} = res -> {res, state}
       _ -> {{:error, :get_open_prs}, state}
     end
+  end
+
+  # Rate limit injection for the poller's reads: while `rate_limited` holds a
+  # number of seconds, they answer as the real server does on a 403 or 429.
+  def do_handle_call(action, _repo_conn, _args, %{rate_limited: seconds} = state)
+      when action in [:get_open_prs, :list_new_comments] and is_integer(seconds) do
+    {{:error, :rate_limited, seconds}, state}
+  end
+
+  # `issue_comments` holds the repository's comments as the real server
+  # parses them (`GitHub.tcomment`).
+  def do_handle_call(:list_new_comments, repo_conn, {_since, after_id}, state) do
+    comments =
+      state
+      |> Map.get(repo_conn, %{})
+      |> Map.get(:issue_comments, [])
+      |> Enum.sort_by(& &1.id)
+
+    result =
+      case after_id do
+        nil -> Enum.take(comments, -1)
+        after_id -> Enum.filter(comments, &(&1.id > after_id))
+      end
+
+    {{:ok, result}, state}
   end
 
   def do_handle_call(:get_open_prs, repo_conn, {}, state) do

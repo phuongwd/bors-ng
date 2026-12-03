@@ -169,6 +169,14 @@ defmodule BorsNG.Application do
         type: :worker,
         id: BorsNG.Worker.Batcher.GetBorsToml.Cache,
         start: {BorsNG.Worker.Batcher.GetBorsToml.Cache, :start_link, []}
+      },
+      # Polling mode (`BORS_POLLING`); without it, the poller doesn't start.
+      # It hands GitHub's events to the webhook handlers, which use every
+      # worker above, so it comes last.
+      %{
+        type: :worker,
+        id: BorsNG.Worker.Poller,
+        start: {BorsNG.Worker.Poller, :start_link, []}
       }
     ]
   end

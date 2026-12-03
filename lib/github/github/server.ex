@@ -275,8 +275,24 @@ defmodule BorsNG.GitHub.Server do
     )
     |> case do
       {:ok, prs} -> {:ok, prs}
-      {:error, status, _prs} -> {:error, :get_open_prs, status}
+      {:error, %{status: status} = env, _prs} -> rate_limit_error(env, :get_open_prs, status)
     end
+  end
+
+  # The poller's read of new comments: newest first, page by page, until a
+  # page reaches `after_id`, the newest comment it has handled. `since` only
+  # makes the answer smaller; GitHub filters it on `updated_at`, so an edited
+  # old comment still comes back and is dropped here by its id. With no
+  # `after_id`, it returns the newest comment alone, to set the mark.
+  @max_comment_pages 50
+
+  def do_handle_call(:list_new_comments, {{:raw, token}, repo_xref}, {since, after_id}) do
+    query =
+      [sort: "created", direction: "desc", per_page: if(after_id, do: @per_page, else: 1)] ++
+        if(since, do: [since: DateTime.to_iso8601(since)], else: [])
+
+    url = "#{site()}/repositories/#{repo_xref}/issues/comments?" <> URI.encode_query(query)
+    list_new_comments_(token, url, after_id, [], @max_comment_pages)
   end
 
   # The branch deleter retargets these PRs. A page that fails ends the list,
@@ -289,7 +305,7 @@ defmodule BorsNG.GitHub.Server do
     )
     |> case do
       {:ok, prs} -> {:ok, prs}
-      {:error, _status, prs} -> {:ok, prs}
+      {:error, _env, prs} -> {:ok, prs}
     end
   end
 
@@ -927,8 +943,8 @@ defmodule BorsNG.GitHub.Server do
   # repository with thousands of open PRs, most of half an hour, while every
   # other GitHub call waited behind it.
   #
-  # A page that fails returns its status with the PRs before it.
-  @spec get_open_prs_(binary, binary, [tpr]) :: {:ok, [tpr]} | {:error, integer, [tpr]}
+  # A page that fails returns its response with the PRs before it.
+  @spec get_open_prs_(binary, binary, [tpr]) :: {:ok, [tpr]} | {:error, Tesla.Env.t(), [tpr]}
   defp get_open_prs_(token, url, append) do
     "token #{token}"
     |> tesla_client(@content_type)
@@ -950,8 +966,84 @@ defmodule BorsNG.GitHub.Server do
           [next] -> get_open_prs_(token, next.url, prs)
         end
 
-      %{status: status} ->
-        {:error, status, append}
+      env ->
+        {:error, env, append}
+    end
+  end
+
+  defp list_new_comments_(token, url, after_id, acc, pages_left) do
+    "token #{token}"
+    |> tesla_client(@content_type)
+    |> Tesla.get!(url, query: get_url_params(url))
+    |> case do
+      %{body: raw, status: 200, headers: headers} ->
+        page = raw |> Jason.decode!() |> Enum.map(&comment_from_json/1)
+        new = Enum.filter(page, &(is_nil(after_id) or &1.id > after_id))
+        acc = acc ++ new
+        reached_mark? = is_nil(after_id) or length(new) < length(page)
+
+        case get_next_headers(headers) do
+          [next] when not reached_mark? and pages_left > 1 ->
+            list_new_comments_(token, next.url, after_id, acc, pages_left - 1)
+
+          _ ->
+            {:ok, Enum.sort_by(acc, & &1.id)}
+        end
+
+      %{status: status} = env ->
+        rate_limit_error(env, :list_new_comments, status)
+    end
+  end
+
+  # The issue number is the last part of `issue_url`; the comment itself does
+  # not say whether the issue is a pull request.
+  defp comment_from_json(json) do
+    number =
+      json["issue_url"]
+      |> String.split("/")
+      |> List.last()
+      |> String.to_integer()
+
+    {:ok, created_at, _} = DateTime.from_iso8601(json["created_at"])
+
+    %{
+      id: json["id"],
+      issue_number: number,
+      user: Map.take(json["user"], ["id", "login", "avatar_url"]),
+      body: json["body"],
+      created_at: created_at
+    }
+  end
+
+  # A rate limit is answered as `{:error, :rate_limited, seconds}`, the time
+  # GitHub asks to wait: `retry-after` if given, else until
+  # `x-ratelimit-reset` when no requests are left, else a minute, as GitHub's
+  # rate-limit docs say. Any other failure keeps its usual shape.
+  defp rate_limit_error(env, action, status) do
+    if status in [403, 429] and rate_limited?(env) do
+      {:error, :rate_limited, rate_limit_wait_sec(env)}
+    else
+      {:error, action, status}
+    end
+  end
+
+  @doc false
+  def rate_limit_wait_sec(env, now \\ System.os_time(:second)) do
+    retry_after = Tesla.get_header(env, "retry-after")
+    remaining = Tesla.get_header(env, "x-ratelimit-remaining")
+    reset = Tesla.get_header(env, "x-ratelimit-reset")
+
+    cond do
+      retry_after != nil -> max(parse_int(retry_after, 60), 1)
+      remaining == "0" and reset != nil -> max(parse_int(reset, now + 60) - now, 1)
+      true -> 60
+    end
+  end
+
+  defp parse_int(value, default) do
+    case Integer.parse(value) do
+      {n, _} -> n
+      :error -> default
     end
   end
 
@@ -1215,6 +1307,10 @@ defmodule BorsNG.GitHub.Server do
         {:reply, result, state}
 
       :ok ->
+        {:reply, result, state}
+
+      # A new token does not lift a rate limit; asking again only spends more.
+      {:error, :rate_limited, _seconds} ->
         {:reply, result, state}
 
       _ ->

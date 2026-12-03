@@ -46,6 +46,10 @@ defmodule BorsNG.Database.Project do
     field(:batch_timeout_sec, :integer, default: 60 * 60 * 2)
     field(:auto_reviewer_required_perm, ProjectPermission, default: nil)
     field(:auto_member_required_perm, ProjectPermission, default: nil)
+    # The poller's mark: the newest comment it has handled, and when that was
+    # written. Nil until the poller first reads the repository.
+    field(:poll_comment_xref, :integer)
+    field(:poll_comment_at, :utc_datetime)
 
     timestamps()
   end
@@ -90,6 +94,24 @@ defmodule BorsNG.Database.Project do
       |> repo.one!()
 
     {{:installation, installation_xref}, repo_xref}
+  end
+
+  @doc """
+  How often, in seconds, a running batch or try checks its CI status.
+  `BORS_BATCH_POLL_PERIOD_SEC`, when set, replaces the project's own value,
+  so it can be shortened without editing the database.
+  """
+  @spec batch_poll_period_sec(t) :: pos_integer
+  def batch_poll_period_sec(%Project{batch_poll_period_sec: own}) do
+    case Confex.get_env(:bors, :batch_poll_period_sec) do
+      period when is_integer(period) and period > 0 -> period
+      _ -> own
+    end
+  end
+
+  @spec changeset_poll_mark(t, map) :: Ecto.Changeset.t()
+  def changeset_poll_mark(struct, params) do
+    cast(struct, params, [:poll_comment_xref, :poll_comment_at])
   end
 
   @spec changeset(t | Ecto.Changeset.t(), map) :: Ecto.Changeset.t()

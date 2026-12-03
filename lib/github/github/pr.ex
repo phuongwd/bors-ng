@@ -181,4 +181,32 @@ defmodule BorsNG.GitHub.Pr do
   def from_json(x) do
     {:error, x}
   end
+
+  @doc """
+  The JSON a `pull_request` webhook carries for this PR, enough for
+  `from_json/1` to give it back. The poller hands it to the webhook handlers.
+  """
+  @spec to_json(t) :: tjson
+  def to_json(%BorsNG.GitHub.Pr{} = pr) do
+    %{
+      "number" => pr.number,
+      "title" => pr.title,
+      "body" => pr.body,
+      "state" => Atom.to_string(pr.state),
+      "draft" => pr.draft,
+      "base" => %{"ref" => pr.base_ref, "repo" => %{"id" => pr.base_repo_id}},
+      "head" => %{
+        "sha" => pr.head_sha,
+        "ref" => pr.head_ref,
+        "repo" => %{"id" => pr.head_repo_id}
+      },
+      "user" => %{
+        "id" => pr.user.id,
+        "login" => pr.user.login,
+        "avatar_url" => pr.user.avatar_url
+      },
+      "merged_at" => if(pr.merged, do: "merged", else: nil),
+      "mergeable" => pr.mergeable
+    }
+  end
 end
