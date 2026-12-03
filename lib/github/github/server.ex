@@ -986,13 +986,27 @@ defmodule BorsNG.GitHub.Server do
           [next] when not reached_mark? and pages_left > 1 ->
             list_new_comments_(token, next.url, after_id, acc, pages_left - 1)
 
+          [_next] when not reached_mark? ->
+            Logger.warning(
+              "list_new_comments: stopped after #{@max_comment_pages} pages; " <>
+                "new comments older than these are skipped"
+            )
+
+            {:ok, sort_unique(acc)}
+
           _ ->
-            {:ok, Enum.sort_by(acc, & &1.id)}
+            {:ok, sort_unique(acc)}
         end
 
       %{status: status} = env ->
         rate_limit_error(env, :list_new_comments, status)
     end
+  end
+
+  # Pages are read newest first, so a comment written while paging moves one
+  # already read onto the next page.
+  defp sort_unique(comments) do
+    comments |> Enum.uniq_by(& &1.id) |> Enum.sort_by(& &1.id)
   end
 
   # The issue number is the last part of `issue_url`; the comment itself does
@@ -1006,12 +1020,19 @@ defmodule BorsNG.GitHub.Server do
 
     {:ok, created_at, _} = DateTime.from_iso8601(json["created_at"])
 
+    updated_at =
+      case DateTime.from_iso8601(json["updated_at"] || "") do
+        {:ok, at, _} -> at
+        _ -> created_at
+      end
+
     %{
       id: json["id"],
       issue_number: number,
       user: Map.take(json["user"], ["id", "login", "avatar_url"]),
       body: json["body"],
-      created_at: created_at
+      created_at: created_at,
+      updated_at: updated_at
     }
   end
 

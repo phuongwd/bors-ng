@@ -345,11 +345,15 @@ defmodule BorsNG.GitHub.ServerMock do
 
   # `issue_comments` holds the repository's comments as the real server
   # parses them (`GitHub.tcomment`).
-  def do_handle_call(:list_new_comments, repo_conn, {_since, after_id}, state) do
+  # As GitHub does, `since` filters on `updated_at` (a comment without one
+  # was never edited).
+  def do_handle_call(:list_new_comments, repo_conn, {since, after_id}, state) do
     comments =
       state
       |> Map.get(repo_conn, %{})
       |> Map.get(:issue_comments, [])
+      |> Enum.map(&Map.put_new(&1, :updated_at, &1.created_at))
+      |> Enum.filter(&(is_nil(since) or DateTime.compare(&1.updated_at, since) != :lt))
       |> Enum.sort_by(& &1.id)
 
     result =

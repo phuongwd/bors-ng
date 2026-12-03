@@ -146,7 +146,8 @@ defmodule BorsNG.GitHub do
           issue_number: integer,
           user: map,
           body: binary | nil,
-          created_at: DateTime.t()
+          created_at: DateTime.t(),
+          updated_at: DateTime.t()
         }
 
   @doc """

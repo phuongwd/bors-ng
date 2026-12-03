@@ -248,6 +248,57 @@ defmodule BorsNG.Worker.SyncerTest do
     assert p1.open
   end
 
+  # A push bors missed: the sync must not carry the approval over to it.
+  test "a sync that finds a new head drops the approval of the old one", %{
+    proj: proj,
+    proj_conn: proj_conn
+  } do
+    GitHub.ServerMock.put_state(%{
+      proj_conn => %{
+        pulls: %{
+          1 => %GitHub.Pr{
+            number: 1,
+            title: "Test PR",
+            body: "test pr body",
+            state: :open,
+            base_ref: "master",
+            head_sha: "B",
+            user: %GitHub.User{login: "maya", id: 1, avatar_url: "whatevs"}
+          }
+        },
+        comments: %{1 => []},
+        collaborators: []
+      }
+    })
+
+    patch =
+      Repo.insert!(%Patch{
+        project_id: proj.id,
+        pr_xref: 1,
+        title: "Test PR",
+        into_branch: "master",
+        commit: "A",
+        open: true
+      })
+
+    batch =
+      Repo.insert!(%Batch{
+        project_id: proj.id,
+        state: :waiting,
+        into_branch: "master",
+        last_polled: DateTime.to_unix(DateTime.utc_now(), :second)
+      })
+
+    Repo.insert!(%LinkPatchBatch{patch_id: patch.id, batch_id: batch.id, reviewer: "rvr"})
+
+    Syncer.synchronize_project(proj.id)
+    _ = :sys.get_state(BorsNG.Worker.Batcher.Registry.get(proj.id))
+    _ = :sys.get_state(BorsNG.Worker.Attemptor.Registry.get(proj.id))
+
+    assert Repo.get!(Patch, patch.id).commit == "B"
+    assert Repo.all(from(l in LinkPatchBatch, where: l.patch_id == ^patch.id)) == []
+  end
+
   test "synchronize collaborators with correct permissions",
        %{proj: proj, proj_conn: proj_conn} do
     # Set up some GitHub users with different permissions and previous existence

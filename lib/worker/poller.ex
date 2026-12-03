@@ -5,15 +5,17 @@ defmodule BorsNG.Worker.Poller do
 
   Each tick, for every project, it makes these calls (see POLLING.md):
 
-    1. `GET pulls?state=open` (100 a page). A PR it doesn't know is
-       `opened`, a closed one open again is `reopened`, a new head sha is
-       `synchronize`, a draft change is `converted_to_draft` or
-       `ready_for_review`, and a new title, body or base is `edited`. An open
-       patch missing from the list is fetched (`GET pulls/{n}`) and is
-       `closed`.
+    1. `GET pulls?state=open` (100 a page), read first but handled last.
     2. `GET issues/comments` since its mark, newest first, until it reaches
        the newest comment it has handled. Each new comment on a PR is an
-       `issue_comment` `created`.
+       `issue_comment` `created`, run against the head bors read at the
+       last tick.
+    3. The PR changes: a new head sha is `synchronize` (it cancels what the
+       comments approved), a closed patch open again is `reopened`, a draft
+       change is `converted_to_draft` or `ready_for_review`, and a new
+       title, body or base is `edited`. A PR bors has no patch for is
+       synced, with no event. An open patch missing from the list is
+       fetched (`GET pulls/{n}`) and is `closed`.
 
   Each event goes to `BorsNG.WebhookController.do_webhook/3` as the payload a
   webhook would carry, so commands, permissions and the PR handling are the
@@ -22,10 +24,10 @@ defmodule BorsNG.Worker.Poller do
   The mark, the newest comment handled, is kept on the project, so a restart
   doesn't replay commands. Comments are handled in order and the mark moves
   after each one: a bors killed while handling a comment handles it again.
-  An edited comment keeps its id, which the mark has passed, so it is not a
-  command, as with webhooks, where an edit is not `created`. On its first read
-  of a project, the poller only sets the mark and syncs the open PRs: old
-  comments and PR bodies are not replayed.
+  A comment is not run when it was edited before the poller read it, or
+  when bors had no patch for its PR. A command in a PR body is never run.
+  On its first read of a project, the poller only sets the mark and syncs
+  the open PRs: old comments are not replayed.
 
   A rate limit (403 or 429) ends the tick for all projects, and the next one
   waits as long as GitHub asks (`retry-after`, or `x-ratelimit-reset`, or a
@@ -143,9 +145,12 @@ defmodule BorsNG.Worker.Poller do
     project = Repo.get!(Project, project_id)
     conn = Project.installation_project_connection(project_id, Repo)
 
+    # Comments first, against the heads bors already had. A push read in
+    # the same tick then cancels what they approved, as a `synchronize`
+    # webhook would, whichever came first on GitHub. See `poll_comments/4`.
     with {:ok, prs} <- GitHub.get_open_prs(conn),
-         :ok <- sync_prs(project, conn, prs),
-         :ok <- poll_comments(project, conn, prs) do
+         :ok <- poll_comments(project, conn, prs),
+         :ok <- sync_prs(project, conn, prs) do
       :ok
     else
       {:error, :rate_limited, seconds} ->
@@ -183,10 +188,21 @@ defmodule BorsNG.Worker.Poller do
       |> Map.new(&{&1.pr_xref, &1})
 
     Enum.each(prs, fn pr ->
-      known
-      |> Map.get(pr.number)
-      |> pr_events(pr)
-      |> Enum.each(fn {action, changes} -> dispatch_pr(project, action, pr, changes) end)
+      case Map.get(known, pr.number) do
+        # A PR bors has no patch for: new, or closed before bors knew the
+        # repository and now reopened. The list doesn't say which, nor
+        # whether its body was edited since it was written, so it is synced
+        # with no `opened` event, and a command in its body is not run.
+        nil ->
+          Logger.info("Poller: #{project.name}##{pr.number} new to bors; synced")
+          Syncer.sync_patch(project.id, pr)
+          Project.ping!(project.id)
+
+        patch ->
+          patch
+          |> pr_events(pr)
+          |> Enum.each(fn {action, changes} -> dispatch_pr(project, action, pr, changes) end)
+      end
     end)
 
     known
@@ -201,8 +217,7 @@ defmodule BorsNG.Worker.Poller do
   The `pull_request` actions that turn `patch`, as bors has it, into `pr`, as
   GitHub has it, with each action's `changes`.
   """
-  @spec pr_events(Patch.t() | nil, Pr.t()) :: [{binary, map}]
-  def pr_events(nil, _pr), do: [{"opened", %{}}]
+  @spec pr_events(Patch.t(), Pr.t()) :: [{binary, map}]
   def pr_events(%Patch{open: false}, _pr), do: [{"reopened", %{}}]
 
   def pr_events(%Patch{} = patch, %Pr{} = pr) do
@@ -268,6 +283,22 @@ defmodule BorsNG.Worker.Poller do
     end
   end
 
+  # A comment runs against the head bors has for its PR, the one it read
+  # at the last tick (`patch.commit`; `Command.run/1` takes the patch from
+  # the database). The PR changes read in this tick come after: a push since
+  # then is a `synchronize`, which cancels what the comment approved, as with
+  # webhooks. A push before the comment, read in the same tick, cancels it
+  # too; the reviewer has to approve again. Time stamps are not compared: a
+  # commit's date is the author's to set, and the push time is not in the PR.
+  #
+  # Two kinds of comment are not run, and bors says so on the PR when the
+  # comment holds a command:
+  #
+  #   * a comment on a PR bors has no patch for yet: bors never had a head
+  #     for it, so it cannot tell what the comment approved;
+  #   * a comment edited before the poller read it (`updated_at` is not
+  #     `created_at`): GitHub lets anyone with write access edit anyone's
+  #     comment, so its text may not be its author's.
   defp poll_comments(project, conn, prs) do
     since = project.poll_comment_at && DateTime.add(project.poll_comment_at, -@since_slack_sec)
     drafts = Map.new(prs, &{&1.number, &1.draft})
@@ -275,7 +306,7 @@ defmodule BorsNG.Worker.Poller do
     with {:ok, comments} <- GitHub.list_new_comments(conn, since, project.poll_comment_xref) do
       Enum.each(comments, fn comment ->
         if comment.id > project.poll_comment_xref do
-          handle_comment(project, comment, drafts)
+          handle_comment(project, conn, comment, drafts)
           save_mark(project, comment.id, comment.created_at)
         end
       end)
@@ -285,26 +316,59 @@ defmodule BorsNG.Worker.Poller do
   end
 
   # The webhook only handles comments on PRs. The comment doesn't say whether
-  # its issue is one, so look for the PR among the open ones and the patches.
-  defp handle_comment(project, comment, drafts) do
+  # its issue is one, so look for the PR among the patches and the open PRs.
+  defp handle_comment(project, conn, comment, drafts) do
     number = comment.issue_number
 
-    pr? =
-      Map.has_key?(drafts, number) or
-        Repo.exists?(
-          from(p in Patch, where: p.project_id == ^project.id and p.pr_xref == ^number)
-        )
+    known? =
+      Repo.exists?(from(p in Patch, where: p.project_id == ^project.id and p.pr_xref == ^number))
 
-    if pr? do
-      payload = %{
-        "action" => "created",
-        "repository" => %{"id" => project.repo_xref},
-        "issue" => %{"number" => number, "pull_request" => %{}, "draft" => drafts[number]},
-        "comment" => %{"user" => comment.user, "body" => comment.body || ""}
-      }
+    cond do
+      not known? and not Map.has_key?(drafts, number) ->
+        :not_a_pr
 
-      dispatch(project, "issue_comment", number, "comment #{comment.id}", payload)
+      not known? ->
+        skip_comment(project, conn, comment, :unknown_head)
+
+      edited?(comment) ->
+        skip_comment(project, conn, comment, :edited)
+
+      true ->
+        payload = %{
+          "action" => "created",
+          "repository" => %{"id" => project.repo_xref},
+          "issue" => %{"number" => number, "pull_request" => %{}, "draft" => drafts[number]},
+          "comment" => %{"user" => comment.user, "body" => comment.body || ""}
+        }
+
+        dispatch(project, "issue_comment", number, "comment #{comment.id}", payload)
     end
+  end
+
+  defp edited?(%{updated_at: %DateTime{} = updated, created_at: created}),
+    do: DateTime.compare(updated, created) != :eq
+
+  defp edited?(_comment), do: false
+
+  defp skip_comment(project, conn, comment, reason) do
+    Logger.warning(
+      "Poller: #{project.name}##{comment.issue_number} comment #{comment.id} " <>
+        "by #{comment.user["login"]} not run: #{reason}"
+    )
+
+    if BorsNG.Command.parse(comment.body) != [] do
+      GitHub.post_comment(conn, comment.issue_number, skip_message(comment, reason))
+    end
+  end
+
+  defp skip_message(comment, :edited) do
+    "Not run: the comment by @#{comment.user["login"]} was edited before I read it, " <>
+      "and an edited comment is not a command. Write the command in a new comment."
+  end
+
+  defp skip_message(_comment, :unknown_head) do
+    "Not run: I saw this pull request for the first time together with this comment, " <>
+      "so I can't tell which commit it approves. Write the command again."
   end
 
   defp save_mark(project, id, created_at) do
@@ -314,17 +378,42 @@ defmodule BorsNG.Worker.Poller do
     |> Repo.update_all(set: [poll_comment_xref: id, poll_comment_at: at])
   end
 
-  # A handler that raises is logged and passed over, as a webhook that fails
-  # is not delivered again.
+  # Each handler runs in a task, as a webhook's does, so one that raises or
+  # exits cannot take the poller down before it moves its mark, and replay
+  # the same event on every restart. The poller waits for it, so events
+  # stay in order. A handler that fails is logged and passed over, as a
+  # webhook that fails is not delivered again.
   defp dispatch(project, event, number, what, payload) do
     Logger.info("Poller: #{project.name}##{number} #{event} #{what}")
-    WebhookController.do_webhook(%{body_params: payload}, "github", event)
-  rescue
-    e ->
-      Logger.error([
-        "Poller: #{project.name}##{number} #{event} #{what} failed\n",
-        Exception.format(:error, e, __STACKTRACE__)
-      ])
+
+    {module, function} =
+      Application.get_env(:bors, :poller_handler, {WebhookController, :do_webhook})
+
+    metadata = Logger.metadata()
+    timeout = Confex.get_env(:bors, :polling_handler_timeout_ms, 300_000)
+
+    task =
+      Task.Supervisor.async_nolink(WebhookController.TaskSupervisor, fn ->
+        Logger.metadata(metadata)
+        apply(module, function, [%{body_params: payload}, "github", event])
+      end)
+
+    case Task.yield(task, timeout) || Task.shutdown(task) do
+      {:ok, _} ->
+        :ok
+
+      {:exit, reason} ->
+        Logger.error(
+          "Poller: #{project.name}##{number} #{event} #{what} failed: " <>
+            Exception.format_exit(reason)
+        )
+
+      nil ->
+        Logger.error(
+          "Poller: #{project.name}##{number} #{event} #{what} still running " <>
+            "after #{timeout} ms; stopped"
+        )
+    end
   end
 
   defp maybe_sync_installations(state) do

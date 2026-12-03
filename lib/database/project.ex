@@ -98,7 +98,8 @@ defmodule BorsNG.Database.Project do
 
   @doc """
   How often, in seconds, a running batch or try checks its CI status.
-  `BORS_BATCH_POLL_PERIOD_SEC`, when set, replaces the project's own value,
+  `BORS_BATCH_POLL_PERIOD_SEC`, when set, replaces the value of every
+  project, not only the polled ones,
   so it can be shortened without editing the database.
   """
   @spec batch_poll_period_sec(t) :: pos_integer

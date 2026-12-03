@@ -51,6 +51,25 @@ defmodule BorsNG.GitHub.ServerHttpTest do
         {:client_failures, "GET", "/repositories/1/pulls/7/reviews"} ->
           reply(conn, 502, "bad gateway")
 
+        # Newest first, two to a page. A comment written while paging moves
+        # 4 from page 1 onto page 2.
+        {:comment_pages, "GET", "/repositories/1/issues/comments"} ->
+          page = conn.query_params["page"] || "1"
+          next = "#{base_url}/repositories/1/issues/comments?page="
+
+          case page do
+            "1" -> comments_page(conn, [5, 4], next <> "2")
+            "2" -> comments_page(conn, [4, 3], next <> "3")
+            "3" -> comments_page(conn, [2, 1], nil)
+          end
+
+        # Pages that never reach the mark.
+        {:comment_pages_endless, "GET", "/repositories/1/issues/comments"} ->
+          page = String.to_integer(conn.query_params["page"] || "1")
+          ids = [100_000 - 2 * page, 100_000 - 2 * page - 1]
+          next = "#{base_url}/repositories/1/issues/comments?page=#{page + 1}"
+          comments_page(conn, ids, next)
+
         {:malformed_status_json, "GET", @status_path} ->
           reply(conn, 200, "not json")
 
@@ -180,6 +199,25 @@ defmodule BorsNG.GitHub.ServerHttpTest do
       end
     end
 
+    defp comments_page(conn, ids, next) do
+      body =
+        Jason.encode!(
+          Enum.map(ids, fn id ->
+            %{
+              "id" => id,
+              "issue_url" => "https://api.github.com/repos/o/r/issues/1",
+              "user" => %{"id" => 7, "login" => "author", "avatar_url" => ""},
+              "body" => "comment #{id}",
+              "created_at" => "2026-12-03T10:00:00Z",
+              "updated_at" => "2026-12-03T10:00:00Z"
+            }
+          end)
+        )
+
+      headers = if next, do: [{"link", ~s(<#{next}>; rel="next")}], else: []
+      reply(conn, 200, body, headers)
+    end
+
     defp reply(conn, status, body, headers \\ []) do
       conn =
         Enum.reduce(headers, conn, fn {k, v}, c ->
@@ -285,6 +323,30 @@ defmodule BorsNG.GitHub.ServerHttpTest do
                {{:raw, "token"}, 1},
                {"main", "bors.toml"}
              )
+  end
+
+  test "list_new_comments reads each new comment once, oldest first" do
+    ScenarioPlug.set_scenario(:comment_pages)
+
+    assert {:ok, comments} =
+             GitHub.Server.do_handle_call(:list_new_comments, {{:raw, "token"}, 1}, {nil, 1})
+
+    assert Enum.map(comments, & &1.id) == [2, 3, 4, 5]
+    assert %{issue_number: 1, updated_at: ~U[2026-12-03 10:00:00Z]} = hd(comments)
+  end
+
+  test "list_new_comments says so when it stops at its page limit" do
+    ScenarioPlug.set_scenario(:comment_pages_endless)
+
+    log =
+      capture_log(fn ->
+        assert {:ok, comments} =
+                 GitHub.Server.do_handle_call(:list_new_comments, {{:raw, "token"}, 1}, {nil, 0})
+
+        assert length(comments) == 100
+      end)
+
+    assert log =~ "stopped after 50 pages"
   end
 
   test "get_issue_state reads whether an issue is open" do

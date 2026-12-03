@@ -98,6 +98,23 @@ defmodule BorsNG.Worker.PollerTest do
     )
   end
 
+  defp queued?(patch) do
+    Repo.exists?(from(l in LinkPatchBatch, where: l.patch_id == ^patch.id))
+  end
+
+  defp edited_comment(id, number, body) do
+    %{comment(id, number, body) | created_at: ~U[2026-12-03 10:00:00Z]}
+    |> Map.put(:updated_at, ~U[2026-12-03 10:05:00Z])
+  end
+
+  # A project whose mark is set, with patch 1 known at head "C".
+  defp polled_project(project, comments \\ []) do
+    patch = patch!(project, 1, [])
+    put_github([pr(1)], [comment(100, 1, "old") | comments])
+    :ok = Poller.poll_project(project.id)
+    patch
+  end
+
   defp drain(project) do
     _ = :sys.get_state(BorsNG.Worker.Batcher.Registry.get(project.id))
     _ = :sys.get_state(BorsNG.Worker.Attemptor.Registry.get(project.id))
@@ -208,16 +225,20 @@ defmodule BorsNG.Worker.PollerTest do
       assert Repo.all(from(l in LinkPatchBatch, where: l.patch_id == ^patch.id)) == []
     end
 
-    test "an unknown open PR is opened, and its body runs as a command", %{project: project} do
-      put_github([pr(2, draft: true, body: "bors r+")], [])
+    # A PR closed before bors knew the repository, reopened: a webhook
+    # would send `reopened`, which runs no command. The poller can't tell a
+    # reopen from an open, and a body may have been edited, so a PR body is
+    # never a command.
+    test "an unknown open PR is synced, and its body is not run", %{project: project} do
+      put_github([pr(2, body: "bors r+")], [])
 
       assert :ok == Poller.poll_project(project.id)
+      drain(project)
 
-      assert %Patch{open: true, is_draft: true} =
-               Repo.get_by(Patch, project_id: project.id, pr_xref: 2)
-
-      assert [reply] = replies(2)
-      assert reply =~ "is a draft"
+      patch = Repo.get_by(Patch, project_id: project.id, pr_xref: 2)
+      assert %Patch{open: true, body: "bors r+"} = patch
+      refute queued?(patch)
+      assert replies(2) == []
     end
 
     test "a title change is synced", %{project: project} do
@@ -253,6 +274,109 @@ defmodule BorsNG.Worker.PollerTest do
                Poller.pr_events(%{patch | into_branch: "old"}, pr(1, head_sha: "D"))
 
       assert [{"converted_to_draft", %{}}] = Poller.pr_events(patch, pr(1, draft: true))
+    end
+  end
+
+  describe "approvals" do
+    test "a reviewer's r+ queues the PR", %{project: project} do
+      patch = polled_project(project)
+      add_comment(comment(101, 1, "bors r+"))
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+      assert queued?(patch)
+    end
+
+    test "an r+ from someone who is not a reviewer is refused", %{project: project} do
+      patch = polled_project(project)
+      Repo.insert!(%User{user_xref: 24, login: "stranger"})
+      stranger = %{"id" => 24, "login" => "stranger", "avatar_url" => "U"}
+      add_comment(%{comment(101, 1, "bors r+") | user: stranger})
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+      refute queued?(patch)
+      assert [reply] = replies(1)
+      assert reply =~ "Permission denied"
+    end
+
+    # The reviewer approved head C; the author pushed D before the tick.
+    # With webhooks the r+ arrives first and the push cancels it.
+    test "a push read in the same tick as the r+ cancels the approval", %{project: project} do
+      patch = polled_project(project)
+      add_comment(comment(101, 1, "bors r+"))
+      state = GitHub.ServerMock.get_state()
+
+      GitHub.ServerMock.put_state(put_in(state, [@conn, :pulls, 1], pr(1, head_sha: "D")))
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+
+      assert Repo.get!(Patch, patch.id).commit == "D"
+      refute queued?(patch)
+    end
+
+    test "a comment edited into a command before the tick is not run", %{project: project} do
+      patch = polled_project(project)
+      add_comment(edited_comment(101, 1, "bors r+"))
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+
+      refute queued?(patch)
+      assert [reply] = replies(1)
+      assert reply =~ "was edited before I read it"
+      assert %{poll_comment_xref: 101} = Repo.get!(Project, project.id)
+    end
+
+    test "an r+ on a PR bors sees for the first time is not run", %{project: project} do
+      polled_project(project)
+      state = GitHub.ServerMock.get_state()
+
+      state =
+        state
+        |> put_in([@conn, :pulls, 2], pr(2))
+        |> put_in([@conn, :comments, 2], [])
+
+      GitHub.ServerMock.put_state(state)
+      add_comment(comment(101, 2, "bors r+"))
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+
+      patch = Repo.get_by!(Patch, project_id: project.id, pr_xref: 2)
+      refute queued?(patch)
+      assert [reply] = replies(2)
+      assert reply =~ "for the first time"
+    end
+  end
+
+  describe "handler failures" do
+    defmodule ExitingHandler do
+      def do_webhook(_conn, _provider, _event) do
+        send(Application.get_env(:bors, :poller_test_pid), :handled)
+        exit(:boom)
+      end
+    end
+
+    test "a handler that exits is passed over once, and the mark moves", %{project: project} do
+      polled_project(project)
+      add_comment(comment(101, 1, "bors r+"))
+
+      Application.put_env(:bors, :poller_test_pid, self())
+      Application.put_env(:bors, :poller_handler, {ExitingHandler, :do_webhook})
+
+      on_exit(fn ->
+        Application.delete_env(:bors, :poller_handler)
+        Application.delete_env(:bors, :poller_test_pid)
+      end)
+
+      assert :ok == Poller.poll_project(project.id)
+      assert_received :handled
+      assert %{poll_comment_xref: 101} = Repo.get!(Project, project.id)
+
+      assert :ok == Poller.poll_project(project.id)
+      refute_received :handled
     end
   end
 

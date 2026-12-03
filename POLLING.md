@@ -9,7 +9,8 @@ BORS_POLLING=true              # start the poller
 BORS_POLLING_PERIOD=30000      # ms between ticks (default 60000)
 BORS_POLL_PERIOD=30000         # ms between batcher and attemptor polls (default 1800000)
 BORS_BATCH_POLL_PERIOD_SEC=30  # s before a running batch or try checks CI again;
-                               # replaces each project's batch_poll_period_sec (1800)
+                               # replaces batch_poll_period_sec (1800) for every
+                               # project of this bors, webhook or polling alike
 BORS_POLLING_INSTALLATIONS_PERIOD=3600000  # ms between installation syncs
 ```
 
@@ -22,35 +23,62 @@ runs bors and PostgreSQL with these settings.
 
 Each tick, for every project, one project after the other:
 
-1. `GET /repositories/{id}/pulls?state=open&per_page=100`. Each change goes
-   to the same handler as the `pull_request` webhook, as the payload GitHub
-   would send:
-
-   | Change since bors last saw the PR | Action |
-   |-----------------------------------|--------|
-   | PR bors has no patch for | `opened` (a command in the body runs) |
-   | closed patch, open PR | `reopened` |
-   | new title, body or base | `edited` |
-   | draft changed | `converted_to_draft` / `ready_for_review` |
-   | new head sha | `synchronize` (cancels the approval and any try) |
-   | open patch, PR not in the list | `GET pulls/{n}`, then `closed` |
+1. `GET /repositories/{id}/pulls?state=open&per_page=100`. The PRs are read
+   first and their changes handled last, after the comments.
 
 2. `GET /repositories/{id}/issues/comments?sort=created&direction=desc&since=...`,
    page by page until it reaches the newest comment already handled. Each new
    comment on a PR goes, oldest first, to the `issue_comment` webhook handler
    as `created`. Command parsing and permission checks are the webhook's.
 
+3. Each PR change goes to the same handler as the `pull_request` webhook, as
+   the payload GitHub would send:
+
+   | Change since bors last saw the PR | Action |
+   |-----------------------------------|--------|
+   | new head sha | `synchronize` (cancels the approval and any try) |
+   | closed patch, open PR | `reopened` |
+   | new title, body or base | `edited` |
+   | draft changed | `converted_to_draft` / `ready_for_review` |
+   | open patch, PR not in the list | `GET pulls/{n}`, then `closed` |
+   | PR bors has no patch for | synced, no event, no command from the body |
+
+### Which commit a comment approves
+
+A command runs against the patch bors has in its database, whose head is the
+one bors read at the last tick. Comments are handled before the PR changes,
+so a push read in the same tick is a `synchronize` after the comment and
+cancels its approval, as a webhook would. This holds whether the push came
+before or after the comment on GitHub: bors cannot tell, so a reviewer who
+approved after a push in the same tick has to approve again. No time stamp
+is compared: a commit's date is set by its author, and the PR does not carry
+the time of the push.
+
+A sync that finds a head bors has not seen (the hourly installation sync, the
+settings page's sync) also cancels the approval, so a sync cannot carry it
+over to unreviewed commits.
+
+Not run, with a reply on the PR when the comment holds a command:
+
+- A comment on a PR bors has no patch for yet (opened since the last tick):
+  bors never had a head for it. Write the command again.
+- A comment edited before the poller read it (`updated_at` differs from
+  `created_at`). Anyone with write access can edit anyone's comment, so an
+  edited text may not be its author's. An edit after the poller read the
+  comment is ignored, as with webhooks.
+
+A command in a PR body is never run in polling mode: a body can also be
+edited by others before the poller reads it. Write it as a comment.
+
 The newest comment handled (its id and time) is stored on the project, so a
 restart does not replay commands. It moves after each comment: a bors killed
-while handling a comment handles that comment again after the restart.
+while handling a comment handles that comment again after the restart. Each
+handler runs in a supervised task, so a handler that fails is logged and
+passed over and cannot restart the poller on the same comment.
 
 On its first read of a repository, the poller stores the newest comment and
-syncs the open PRs, but runs no command: old comments and PR bodies are not
-replayed when polling is switched on.
-
-An edited comment keeps its id, which the mark has already passed, so an edit
-is not a command, as with webhooks. A comment created and edited between two
-ticks is read once, with its edited text.
+syncs the open PRs, but runs no command: old comments are not replayed when
+polling is switched on.
 
 CI statuses are not read by the poller. The batcher and the attemptor already
 poll them every `BORS_POLL_PERIOD`; `BORS_BATCH_POLL_PERIOD_SEC` sets how long
@@ -65,7 +93,7 @@ Per repository, per tick:
 | Call | Count |
 |------|-------|
 | open PRs | 1 per 100 open PRs |
-| new comments | 1, plus 1 per 100 new comments |
+| new comments | 1, plus 1 per 100 new comments, at most 50 pages (older new comments are skipped, with a warning) |
 | a PR that closed since the last tick | 1 each |
 
 At a 30 s tick that is about 240 calls an hour for a repository with fewer
@@ -93,3 +121,4 @@ never starts before the previous one has ended.
   at most `BORS_POLL_PERIOD` plus `BORS_BATCH_POLL_PERIOD_SEC` late.
 - One bors instance only. Two pollers on one database handle each comment
   twice.
+- Commands in PR bodies (see above).
