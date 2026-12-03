@@ -4,6 +4,8 @@
 #
 #   BORS_ENV_FILE=$HOME/.config/bors-mq/bors.env docker compose up -d --build
 #
+# Stop it with `docker compose down` (the database volume stays).
+#
 # The env file holds the App's secrets and RELEASE_COOKIE
 # (deploy/examples/github-app-manifest/exchange-code.sh writes it). It stays
 # outside the repository; this file names no secret. The database is reachable
@@ -14,6 +16,10 @@ x-bors: &bors
   image: bors-ng:local
   env_file:
     - ${BORS_ENV_FILE:?set BORS_ENV_FILE to the env file with the App secrets}
+    # Optional, for what BORS_ENV_FILE lacks, such as RELEASE_COOKIE in an
+    # env file made by hand. Also outside the repository.
+    - path: ${BORS_EXTRA_ENV_FILE:-/dev/null}
+      required: false
   environment:
     DATABASE_URL: postgres://bors:bors@db/bors
     DATABASE_USE_SSL: "false"
