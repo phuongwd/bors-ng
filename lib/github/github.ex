@@ -147,7 +147,7 @@ defmodule BorsNG.GitHub do
           user: map,
           body: binary | nil,
           created_at: DateTime.t(),
-          updated_at: DateTime.t()
+          updated_at: DateTime.t() | nil
         }
 
   @doc """

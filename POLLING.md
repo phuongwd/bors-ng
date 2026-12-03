@@ -54,14 +54,26 @@ approved after a push in the same tick has to approve again. No time stamp
 is compared: a commit's date is set by its author, and the PR does not carry
 the time of the push.
 
-A sync that finds a head bors has not seen (the hourly installation sync, the
-settings page's sync) also cancels the approval, so a sync cannot carry it
-over to unreviewed commits.
+A push is found against the head the poller last handled for the PR
+(`patches.polled_commit`), not the head in `patches.commit`. Only the poller
+writes `polled_commit`. Anything else that syncs a PR moves `commit`: the
+installation sync, the settings page's sync button, a command that reads the
+PR. If one of them reads a new head between the comment and the tick, the
+command runs against the new head, and the `synchronize` that follows the
+comments still cancels it. The installation sync runs at the end of a tick,
+after the comments, also on the first tick after a restart. A sync that
+finds a moved head cancels the approvals on the old head too.
 
 Not run, with a reply on the PR when the comment holds a command:
 
-- A comment on a PR bors has no patch for yet (opened since the last tick):
-  bors never had a head for it. Write the command again.
+- A comment on a PR the poller has not handled yet (opened since the last
+  tick, or synced only by something else): bors has no head the poller saw
+  for it. Write the command again.
+- A comment on a PR whose head something other than the poller moved since
+  the poller last handled it: a sync that ran after the tick read the PR list
+  is followed by no `synchronize` in that tick.
+- A comment whose `updated_at` GitHub leaves out or the client can't read:
+  bors can't tell whether it was edited.
 - A comment edited before the poller read it (`updated_at` differs from
   `created_at`). Anyone with write access can edit anyone's comment, so an
   edited text may not be its author's. An edit after the poller read the
@@ -84,7 +96,7 @@ CI statuses are not read by the poller. The batcher and the attemptor already
 poll them every `BORS_POLL_PERIOD`; `BORS_BATCH_POLL_PERIOD_SEC` sets how long
 a running batch waits between status checks. Installations and their
 repositories are synced every `BORS_POLLING_INSTALLATIONS_PERIOD`, as the
-admin page's "Sync installations" button does.
+admin page's "Sync installations" button does, at the end of the tick.
 
 ## API calls
 

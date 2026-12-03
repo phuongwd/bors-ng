@@ -209,7 +209,8 @@ defmodule BorsNG.GitHub.ServerHttpTest do
               "user" => %{"id" => 7, "login" => "author", "avatar_url" => ""},
               "body" => "comment #{id}",
               "created_at" => "2026-12-03T10:00:00Z",
-              "updated_at" => "2026-12-03T10:00:00Z"
+              # Comment 5 has a time the client can't read.
+              "updated_at" => if(id == 5, do: "yesterday", else: "2026-12-03T10:00:00Z")
             }
           end)
         )
@@ -333,6 +334,7 @@ defmodule BorsNG.GitHub.ServerHttpTest do
 
     assert Enum.map(comments, & &1.id) == [2, 3, 4, 5]
     assert %{issue_number: 1, updated_at: ~U[2026-12-03 10:00:00Z]} = hd(comments)
+    assert %{id: 5, updated_at: nil} = List.last(comments)
   end
 
   test "list_new_comments says so when it stops at its page limit" do

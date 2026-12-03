@@ -30,6 +30,9 @@ defmodule BorsNG.Database.Patch do
     belongs_to(:stacked_on, Patch)
     field(:head_ref, :string)
     field(:retargeted_from, :string)
+    # Polling mode: the head the poller last read and handled. Only the
+    # poller writes it, so a sync that moves `commit` cannot hide a push.
+    field(:polled_commit, :string)
     timestamps()
   end
 

@@ -103,7 +103,6 @@ defmodule BorsNG.Worker.Poller do
   @spec tick(map) :: {pos_integer, map}
   def tick(state) do
     period = Confex.fetch_env!(:bors, :polling_period)
-    state = maybe_sync_installations(state)
 
     result =
       Project
@@ -114,6 +113,11 @@ defmodule BorsNG.Worker.Poller do
           _ -> {:cont, :ok}
         end
       end)
+
+    # After the comments: a sync moves `patch.commit`, never
+    # `patch.polled_commit`, so a push it finds is still a `synchronize` at
+    # the next tick. Running it last also lets this tick's comments go first.
+    state = maybe_sync_installations(state)
 
     case result do
       {:rate_limited, seconds} ->
@@ -172,7 +176,11 @@ defmodule BorsNG.Worker.Poller do
 
   # First read: take the PRs as they are, with no events.
   defp sync_prs(%Project{poll_comment_xref: nil} = project, _conn, prs) do
-    Enum.each(prs, &Syncer.sync_patch(project.id, &1))
+    Enum.each(prs, fn pr ->
+      Syncer.sync_patch(project.id, pr)
+      mark_polled(project, pr)
+    end)
+
     :ok
   end
 
@@ -196,12 +204,24 @@ defmodule BorsNG.Worker.Poller do
         nil ->
           Logger.info("Poller: #{project.name}##{pr.number} new to bors; synced")
           Syncer.sync_patch(project.id, pr)
+          mark_polled(project, pr)
           Project.ping!(project.id)
 
+        # A patch a sync made or moved before the poller ever handled it:
+        # no comment ran against it (see handle_comment), so there is no
+        # approval to cancel. Its head from now on is this one.
+        %Patch{polled_commit: nil, open: true} ->
+          mark_polled(project, pr)
+
+        # A handler that failed leaves the head as it was, so the next tick
+        # sends the events again rather than forget a push.
         patch ->
-          patch
-          |> pr_events(pr)
-          |> Enum.each(fn {action, changes} -> dispatch_pr(project, action, pr, changes) end)
+          results =
+            patch
+            |> pr_events(pr)
+            |> Enum.map(fn {action, changes} -> dispatch_pr(project, action, pr, changes) end)
+
+          if Enum.all?(results, &(&1 == :ok)), do: mark_polled(project, pr)
       end
     end)
 
@@ -240,7 +260,15 @@ defmodule BorsNG.Worker.Poller do
         true -> []
       end
 
-    pushed = if patch.commit != pr.head_sha, do: [{"synchronize", %{}}], else: []
+    # Against the head the poller last handled, not only `commit`, which any
+    # sync (installation sync, the settings page, a command fetching the PR)
+    # moves without cancelling the approvals made on the old head. A `commit`
+    # that differs from the list (a sync read a head that was pushed over
+    # again) is brought back the same way.
+    pushed =
+      if patch.polled_commit != pr.head_sha or patch.commit != pr.head_sha,
+        do: [{"synchronize", %{}}],
+        else: []
 
     edited ++ draft ++ pushed
   end
@@ -320,15 +348,28 @@ defmodule BorsNG.Worker.Poller do
   defp handle_comment(project, conn, comment, drafts) do
     number = comment.issue_number
 
-    known? =
-      Repo.exists?(from(p in Patch, where: p.project_id == ^project.id and p.pr_xref == ^number))
+    patch = Repo.get_by(Patch, project_id: project.id, pr_xref: number)
+    open? = Map.has_key?(drafts, number)
 
     cond do
-      not known? and not Map.has_key?(drafts, number) ->
+      is_nil(patch) and not open? ->
         :not_a_pr
 
-      not known? ->
+      # bors has no head the poller handled for this PR: no patch yet, or
+      # one a sync made between two ticks.
+      open? and (is_nil(patch) or is_nil(patch.polled_commit)) ->
         skip_comment(project, conn, comment, :unknown_head)
+
+      # Something other than the poller (the settings page's sync, an
+      # installation sync, a command reading the PR) moved the head since
+      # the poller handled it, maybe after this tick read the PR list, so a
+      # `synchronize` may not follow. The command would run on a head the
+      # poller hasn't checked.
+      patch.commit != patch.polled_commit ->
+        skip_comment(project, conn, comment, :moved_head)
+
+      is_nil(comment[:updated_at]) ->
+        skip_comment(project, conn, comment, :no_updated_at)
 
       edited?(comment) ->
         skip_comment(project, conn, comment, :edited)
@@ -348,8 +389,6 @@ defmodule BorsNG.Worker.Poller do
   defp edited?(%{updated_at: %DateTime{} = updated, created_at: created}),
     do: DateTime.compare(updated, created) != :eq
 
-  defp edited?(_comment), do: false
-
   defp skip_comment(project, conn, comment, reason) do
     Logger.warning(
       "Poller: #{project.name}##{comment.issue_number} comment #{comment.id} " <>
@@ -366,9 +405,24 @@ defmodule BorsNG.Worker.Poller do
       "and an edited comment is not a command. Write the command in a new comment."
   end
 
+  defp skip_message(_comment, :no_updated_at) do
+    "Not run: GitHub did not say whether this comment was edited, so I can't " <>
+      "treat it as a command. Write the command in a new comment."
+  end
+
+  defp skip_message(_comment, :moved_head) do
+    "Not run: this pull request's head changed outside my poll before I read " <>
+      "this comment, so I can't tell which commit it approves. Write the command again."
+  end
+
   defp skip_message(_comment, :unknown_head) do
     "Not run: I saw this pull request for the first time together with this comment, " <>
       "so I can't tell which commit it approves. Write the command again."
+  end
+
+  defp mark_polled(project, pr) do
+    from(p in Patch, where: p.project_id == ^project.id and p.pr_xref == ^pr.number)
+    |> Repo.update_all(set: [polled_commit: pr.head_sha])
   end
 
   defp save_mark(project, id, created_at) do
@@ -408,11 +462,15 @@ defmodule BorsNG.Worker.Poller do
             Exception.format_exit(reason)
         )
 
+        :error
+
       nil ->
         Logger.error(
           "Poller: #{project.name}##{number} #{event} #{what} still running " <>
             "after #{timeout} ms; stopped"
         )
+
+        :error
     end
   end
 

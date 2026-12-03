@@ -353,7 +353,9 @@ defmodule BorsNG.GitHub.ServerMock do
       |> Map.get(repo_conn, %{})
       |> Map.get(:issue_comments, [])
       |> Enum.map(&Map.put_new(&1, :updated_at, &1.created_at))
-      |> Enum.filter(&(is_nil(since) or DateTime.compare(&1.updated_at, since) != :lt))
+      |> Enum.filter(
+        &(is_nil(since) or is_nil(&1.updated_at) or DateTime.compare(&1.updated_at, since) != :lt)
+      )
       |> Enum.sort_by(& &1.id)
 
     result =

@@ -1020,10 +1020,12 @@ defmodule BorsNG.GitHub.Server do
 
     {:ok, created_at, _} = DateTime.from_iso8601(json["created_at"])
 
+    # Nil when GitHub gives none the client can read; the poller then
+    # doesn't run the comment, as it can't tell whether it was edited.
     updated_at =
       case DateTime.from_iso8601(json["updated_at"] || "") do
         {:ok, at, _} -> at
-        _ -> created_at
+        _ -> nil
       end
 
     %{

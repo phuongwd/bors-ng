@@ -90,6 +90,7 @@ defmodule BorsNG.Worker.PollerTest do
           title: "T",
           body: "B",
           commit: "C",
+          polled_commit: "C",
           into_branch: "master",
           open: true
         },
@@ -113,6 +114,20 @@ defmodule BorsNG.Worker.PollerTest do
     put_github([pr(1)], [comment(100, 1, "old") | comments])
     :ok = Poller.poll_project(project.id)
     patch
+  end
+
+  # A reviewer's r+ on head C, then a push of D, both before the next tick.
+  # The installation lists the repository, for an installation sync.
+  defp approve_then_push(project) do
+    add_comment(comment(101, 1, "bors r+"))
+    state = GitHub.ServerMock.get_state()
+
+    state
+    |> put_in([@conn, :pulls, 1], pr(1, head_sha: "D"))
+    |> Map.put({:installation, 31}, %{
+      repos: [%GitHub.Repo{id: project.repo_xref, name: project.name}]
+    })
+    |> GitHub.ServerMock.put_state()
   end
 
   defp drain(project) do
@@ -267,7 +282,15 @@ defmodule BorsNG.Worker.PollerTest do
     end
 
     test "pr_events/2 sends nothing for an unchanged PR" do
-      patch = %Patch{open: true, title: "T", body: "B", into_branch: "master", commit: "C"}
+      patch = %Patch{
+        open: true,
+        title: "T",
+        body: "B",
+        into_branch: "master",
+        commit: "C",
+        polled_commit: "C"
+      }
+
       assert Poller.pr_events(patch, pr(1)) == []
 
       assert [{"edited", %{"base" => %{"ref" => %{"from" => "old"}}}}, {"synchronize", %{}}] =
@@ -329,6 +352,124 @@ defmodule BorsNG.Worker.PollerTest do
       assert %{poll_comment_xref: 101} = Repo.get!(Project, project.id)
     end
 
+    # The reviewer approved C, the author pushed D, then a sync read D before
+    # the poller handled the r+. The sync moves `commit`, so the r+ runs on
+    # D; the poller still sends `synchronize`, as it last handled C.
+    test "an installation sync due in the tick does not carry an r+ to a new head",
+         %{project: project} do
+      patch = polled_project(project)
+      approve_then_push(project)
+      period = Confex.fetch_env!(:bors, :polling_installations_period)
+      due = System.monotonic_time(:millisecond) - period - 1
+
+      {_delay, state} =
+        with_polling(fn ->
+          {:ok, state} = Poller.init(:ok)
+          Poller.tick(%{state | installations_synced_at: due})
+        end)
+
+      drain(project)
+
+      assert state.installations_synced_at > due
+      assert Repo.get!(Patch, patch.id).commit == "D"
+      refute queued?(patch)
+    end
+
+    # bors was down while the r+ and the push happened. At start no
+    # installation sync has run yet, so the first tick runs one.
+    test "a restart with a pending r+ and a moved head does not approve the new head",
+         %{project: project} do
+      patch = polled_project(project)
+      approve_then_push(project)
+
+      {_delay, state} =
+        with_polling(fn ->
+          {:ok, state} = Poller.init(:ok)
+          assert state.installations_synced_at == nil
+          Poller.tick(state)
+        end)
+
+      drain(project)
+
+      assert is_integer(state.installations_synced_at)
+      assert Repo.get!(Patch, patch.id).commit == "D"
+      refute queued?(patch)
+    end
+
+    test "the settings page's sync between two ticks does not carry an r+ to a new head",
+         %{project: project} do
+      patch = polled_project(project)
+      approve_then_push(project)
+
+      BorsNG.Worker.Syncer.synchronize_project(project.id)
+      assert Repo.get!(Patch, patch.id).commit == "D"
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+      refute queued?(patch)
+      assert [reply] = replies(1)
+      assert reply =~ "head changed outside my poll"
+    end
+
+    # The tick read head C; then the author pushed D and a sync moved the
+    # patch to D, before the r+ was handled. The tick's list still says C,
+    # so no `synchronize` follows: the comment itself must be refused.
+    test "a sync after the tick read the PR list does not carry an r+ to a new head",
+         %{project: project} do
+      patch = polled_project(project)
+      add_comment(comment(101, 1, "bors r+"))
+      patch |> Ecto.Changeset.change(commit: "D") |> Repo.update!()
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+
+      refute queued?(patch)
+      assert [reply] = replies(1)
+      assert reply =~ "head changed outside my poll"
+      # The list said C: the patch goes back to C. A tick that reads D sends
+      # `synchronize`.
+      assert %Patch{commit: "C", polled_commit: "C"} = Repo.get!(Patch, patch.id)
+    end
+
+    test "an r+ on an open patch the poller never handled is not run", %{project: project} do
+      polled_project(project)
+      patch = patch!(project, 2, polled_commit: nil)
+      state = GitHub.ServerMock.get_state()
+
+      state =
+        state
+        |> put_in([@conn, :pulls, 2], pr(2))
+        |> put_in([@conn, :comments, 2], [])
+
+      GitHub.ServerMock.put_state(state)
+      add_comment(comment(101, 2, "bors r+"))
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+
+      refute queued?(patch)
+      assert [reply] = replies(2)
+      assert reply =~ "for the first time"
+      assert Repo.get!(Patch, patch.id).polled_commit == "C"
+    end
+
+    test "a comment with no readable updated_at is not run", %{project: project} do
+      patch = polled_project(project)
+
+      add_comment(
+        %{comment(101, 1, "bors r+") | created_at: ~U[2026-12-03 10:00:00Z]}
+        |> Map.put(:updated_at, nil)
+      )
+
+      assert :ok == Poller.poll_project(project.id)
+      drain(project)
+
+      refute queued?(patch)
+      assert [reply] = replies(1)
+      assert reply =~ "did not say whether this comment was edited"
+      assert %{poll_comment_xref: 101} = Repo.get!(Project, project.id)
+    end
+
     test "an r+ on a PR bors sees for the first time is not run", %{project: project} do
       polled_project(project)
       state = GitHub.ServerMock.get_state()
@@ -377,6 +518,27 @@ defmodule BorsNG.Worker.PollerTest do
 
       assert :ok == Poller.poll_project(project.id)
       refute_received :handled
+    end
+
+    test "a push whose handler exits is sent again at the next tick", %{project: project} do
+      patch = polled_project(project)
+      state = GitHub.ServerMock.get_state()
+      GitHub.ServerMock.put_state(put_in(state, [@conn, :pulls, 1], pr(1, head_sha: "D")))
+
+      Application.put_env(:bors, :poller_test_pid, self())
+      Application.put_env(:bors, :poller_handler, {ExitingHandler, :do_webhook})
+
+      on_exit(fn ->
+        Application.delete_env(:bors, :poller_handler)
+        Application.delete_env(:bors, :poller_test_pid)
+      end)
+
+      assert :ok == Poller.poll_project(project.id)
+      assert_received :handled
+      assert Repo.get!(Patch, patch.id).polled_commit == "C"
+
+      assert :ok == Poller.poll_project(project.id)
+      assert_received :handled
     end
   end
 
